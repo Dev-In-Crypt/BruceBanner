@@ -83,8 +83,10 @@ def upload_tiktok(page, cfg, nick, path, text) -> str:
     return link.get_attribute("href").split("?")[0]  # newest first; a pinned post would come before it
 
 
-def upload_youtube(page, cfg, path, title, description) -> str:
-    page.goto(YOUTUBE_UPLOAD, wait_until="domcontentloaded")
+def upload_youtube(page, cfg, path, title, description, channel_id="") -> str:
+    # a second (brand) channel of the Google account: its own Studio, else the upload goes to the main channel
+    page.goto(f"https://studio.youtube.com/channel/{channel_id}/videos/upload?d=ud" if channel_id else YOUTUBE_UPLOAD,
+              wait_until="domcontentloaded")
     if logged_out(page):
         raise instagram.HealthProblem("logged_out")
     first(page, YT["file"], 60_000, visible=False).set_input_files(str(path))
@@ -138,7 +140,8 @@ def upload(page, cfg, con, post, acc) -> str:
     if acc["platform"] == "x":
         return upload_x(page, cfg, acc["nick"], post["file_path"], post["caption"])
     hook = con.execute("SELECT hook FROM kick_clips WHERE id = ?", (post["clip_id"],)).fetchone()[0]
-    return upload_youtube(page, cfg, post["file_path"], hook or post["caption"], post["caption"])
+    return upload_youtube(page, cfg, post["file_path"], hook or post["caption"], post["caption"],
+                          acc.get("channel_id", ""))
 
 
 def mark(con, post, acc, url=None, error=None) -> str:

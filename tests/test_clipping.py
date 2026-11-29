@@ -201,3 +201,20 @@ def test_campaign_go_runs_everything_now(cfg, con, media, monkeypatch):
     assert got == {"approved": 1, "planned": 1, "published": 1, "failed": 0}
     assert con.execute("SELECT hook FROM kick_clips").fetchone()[0] == "AI hook"
     assert "campaign-go kick" in sent[-1]
+
+
+def test_youtube_upload_goes_to_the_brand_channel(cfg):
+    from clips import shorts
+
+    class Page:
+        def goto(self, url, **kw):
+            self.url = url
+            raise StopIteration  # only the address matters here
+    p = Page()
+    for cid, want in (("UCabc", "https://studio.youtube.com/channel/UCabc/videos/upload?d=ud"),
+                      ("", shorts.YOUTUBE_UPLOAD)):
+        try:
+            shorts.upload_youtube(p, cfg, "x.mp4", "t", "d", cid)
+        except StopIteration:
+            pass
+        assert p.url == want
