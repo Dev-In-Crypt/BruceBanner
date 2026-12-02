@@ -50,7 +50,9 @@ def run_maintenance(cfg, con, dry, now=None) -> dict:
                 n["debug"] += _rm(f, dry, "old debug file")
     # 4. orphans in build/ and tmp/ older than a day
     referenced = {str(Path(r[0]).resolve().with_suffix(s)) for r in con.execute(  # .jpg: the reel's cover
-        "SELECT file_path FROM publications WHERE file_path IS NOT NULL") for s in (".mp4", ".jpg")}
+        "SELECT file_path FROM publications WHERE file_path IS NOT NULL UNION ALL "
+        "SELECT file_path FROM clip_posts WHERE file_path IS NOT NULL AND state IN ('planned','built')")
+        for s in (".mp4", ".jpg")}  # a clip waiting out a pause stays (02.12 all queued YouTube clips were lost)
     day_ago = time.time() - 86400
     for d in ("build", "tmp"):
         for f in (cfg["data"] / d).iterdir():
