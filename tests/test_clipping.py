@@ -106,17 +106,35 @@ def test_plan_build_notify(cfg, con, media, monkeypatch):
 
 def test_stats_alerts_on_gone_posts(cfg, con, monkeypatch):
     con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at) VALUES ('A','kick','l','u','x')")
-    for i, url in enumerate(("https://t/ok", "https://t/gone")):
+    for i, url in enumerate(("https://t/ok", "https://t/gone", "https://youtube.com/shorts/blocked")):
         con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, post_url,"
                     " published_at, created_at) VALUES ('A', ?, 'tiktok', 'kick', 'published', 'x', ?, ?, 'x')",
                     (f"acc{i}", url, datetime.now(timezone.utc).isoformat()))
     con.commit()
     monkeypatch.setattr(clipping, "views_of", lambda url: 1234 if url.endswith("ok") else None)
+    monkeypatch.setattr(clipping, "alive", lambda url: "youtube" in url)  # yt-dlp blocked, oEmbed says public
     sent = []
     monkeypatch.setattr(telegram, "send", lambda text, **kw: sent.append(text) or True)
-    assert clipping.stats(cfg, con, False) == {"ok": 1, "gone": 1}
-    assert "https://t/gone" in sent[0]
+    assert clipping.stats(cfg, con, False) == {"ok": 2, "gone": 1}
+    assert "https://t/gone" in sent[0] and "blocked" not in sent[0]
     assert con.execute("SELECT last_views FROM clip_posts WHERE post_url = 'https://t/ok'").fetchone()[0] == 1234
+
+
+def test_youtube_views_via_api(monkeypatch):
+    import io, json as js
+    calls = []
+    def fake(url, timeout):
+        calls.append(url)
+        items = {"pub1234567a": [{"statistics": {"viewCount": "3260"}, "status": {"privacyStatus": "public"}}],
+                 "priv234567a": [{"statistics": {}, "status": {"privacyStatus": "private"}}]}
+        vid = url.split("id=")[1].split("&")[0]
+        return io.BytesIO(js.dumps({"items": items.get(vid, [])}).encode())
+    monkeypatch.setattr(clipping.urllib.request, "urlopen", fake)
+    monkeypatch.setenv("YOUTUBE_API_KEY", "k")
+    assert clipping.views_of("https://youtube.com/shorts/pub1234567a") == 3260
+    assert clipping.views_of("https://youtube.com/shorts/priv234567a") is None
+    assert clipping.views_of("https://youtube.com/shorts/gone234567a") is None
+    assert len(calls) == 3
 
 
 def ready_clips(con, media, n, campaign="kick"):
@@ -137,10 +155,13 @@ def test_hot_plan_posts_now_on_campaign_accounts_only(cfg, con, media):
     ready_clips(con, media, 6)
     now = datetime(2026, 11, 26, 6, 0, tzinfo=timezone.utc)  # night in New York: outside the window
     got = clipping.plan(cfg, con, False, now, random.Random(1), hot="kick")
-    assert sorted(i["account"] for i in got) == ["tt1", "tt1", "x1", "x1"]  # 2 each, yt9 is another campaign
+    assert sorted(i["account"] for i in got) == ["tt1", "x1"]  # 1 each (12 h gap), yt9 is another campaign
     times = sorted({r[0] for r in con.execute("SELECT scheduled_at FROM clip_posts")})
-    assert times == ["2026-11-26T06:00:00Z", "2026-11-26T06:20:00Z"]         # now, then hot_gap_minutes later
-    assert con.execute("SELECT COUNT(DISTINCT clip_id) FROM clip_posts").fetchone()[0] == 4
+    assert times == ["2026-11-26T06:00:00Z"]                                 # right now
+    assert clipping.plan(cfg, con, False, now + timedelta(hours=11), random.Random(1), hot="kick") == []
+    con.execute("UPDATE clip_posts SET published_at = '2026-11-26T08:00:00Z' WHERE account = 'tt1'")  # went out late
+    got = clipping.plan(cfg, con, False, now + timedelta(hours=12), random.Random(1), hot="kick")
+    assert [i["account"] for i in got] == ["x1"]  # the gap counts from the real publish time
 
 
 def test_parallel_publish_one_session_per_profile(cfg, con, monkeypatch):

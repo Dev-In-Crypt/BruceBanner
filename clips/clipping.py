@@ -6,10 +6,15 @@ the operator gets the links to submit on clipping.net within the campaign's post
 """
 import json
 import logging
+import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -52,8 +57,15 @@ def plan(cfg, con, dry, now=None, rng=None, hot=None) -> list[dict]:
     tz, out = ZoneInfo(k["timezone"]), []
     lo, hi = planner.day_bounds(now, tz)
     accs = [a for a in accounts(cfg) if not hot or a["campaign"] == hot]
+    # owner: 1 post a day at a random time (10:00 today, 15:00 tomorrow, 12:00 after); the gap only stops hot mode
+    # from posting right after a regular post, the window already keeps two days' posts 12 h apart
+    gap = timedelta(hours=k.get("min_post_gap_hours", 12))
     rng.shuffle(accs)
     for a in accs:
+        last = con.execute("SELECT MAX(MAX(scheduled_at), COALESCE(MAX(published_at), '')) FROM clip_posts"
+                           " WHERE account = ? AND state != 'failed'",
+                           (a["nick"],)).fetchone()[0]
+        last = last and db.parse_iso(last)
         existing = [] if hot else [db.parse_iso(r[0]) for r in con.execute(
             "SELECT scheduled_at FROM clip_posts WHERE account = ? AND state != 'failed' AND scheduled_at >= ? "
             "AND scheduled_at < ?", (a["nick"], lo, hi))]
@@ -61,7 +73,7 @@ def plan(cfg, con, dry, now=None, rng=None, hot=None) -> list[dict]:
             clip = next_clip(con, a["campaign"], a["nick"])
             slot = clip and (now + timedelta(minutes=n * k["hot_gap_minutes"]) if hot else
                              planner.pick_slot(now, now.astimezone(tz).date(), existing, k, tz, rng))
-            if not slot:
+            if not slot or (last and slot < last + gap):
                 break
             camp = kick.campaign(cfg, a["campaign"])
             item = {"account": a["nick"], "platform": a["platform"], "clip": clip["id"],
@@ -77,6 +89,7 @@ def plan(cfg, con, dry, now=None, rng=None, hot=None) -> list[dict]:
                 except sqlite3.IntegrityError:  # this account already had the clip (a failed post keeps its row)
                     continue
             existing.append(slot)
+            last = slot
             out.append(item)
     for it in out:
         print(f"{it['account']:20} {it['platform']:8} {it['local_time']}  {it['clip']}  {it['hook']}")
@@ -160,8 +173,27 @@ def notify(cfg, con, dry, now=None) -> int:
     return len(rows)
 
 
+def youtube_views(url: str, key: str) -> int | None:
+    """YouTube Data API (a server's yt-dlp gets "sign in, not a bot"). None: gone, not public or the API failed."""
+    m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{11})", url)
+    q = urllib.parse.urlencode({"part": "statistics,status", "id": m and m[1], "key": key})
+    try:
+        with urllib.request.urlopen(f"https://www.googleapis.com/youtube/v3/videos?{q}", timeout=30) as r:
+            items = json.load(r).get("items") or []
+    except (OSError, ValueError) as e:
+        log.info("views of %s: youtube api: %s", url, e)
+        return None
+    if not items or items[0]["status"]["privacyStatus"] != "public":
+        return None
+    return int(items[0]["statistics"].get("viewCount", 0))
+
+
 def views_of(url: str) -> int | None:
-    """Public view count via yt-dlp (no login). None: the post is gone, private or unreadable."""
+    """Public view count: YouTube Data API when YOUTUBE_API_KEY is set, else yt-dlp (no login).
+    None: the post is gone, private or unreadable."""
+    key = os.environ.get("YOUTUBE_API_KEY")
+    if key and ("youtube.com/" in url or "youtu.be/" in url):
+        return youtube_views(url, key)
     r = subprocess.run([sys.executable, "-m", "yt_dlp", "-q", "--skip-download", "--dump-json", url],
                        capture_output=True, text=True, timeout=120)
     if r.returncode:
@@ -170,12 +202,30 @@ def views_of(url: str) -> int | None:
     return json.loads(r.stdout).get("view_count")
 
 
+def alive(url: str) -> bool:
+    """YouTube asks a server's yt-dlp to sign in ("not a bot"): oEmbed still tells a public video (200) from a gone or
+    private one (401/403/404). Other platforms: no fallback."""
+    if "youtube.com/" not in url and "youtu.be/" not in url:
+        return False
+    q = urllib.parse.urlencode({"url": url, "format": "json"})
+    try:
+        with urllib.request.urlopen(f"https://www.youtube.com/oembed?{q}", timeout=30) as r:
+            return r.status == 200
+    except urllib.error.HTTPError:
+        return False
+    except OSError:  # network trouble: not proof the post is gone
+        return True
+
+
 def stats(cfg, con, dry, days=30) -> dict:
     """Views of our posts; an alert when one disappears (clipping.net does not pay for deleted or private posts)."""
     since = db.iso(datetime.now(timezone.utc) - timedelta(days=days))
     counts, gone = {"ok": 0, "gone": 0}, []
     for p in con.execute("SELECT * FROM clip_posts WHERE state = 'published' AND published_at >= ?", (since,)):
         v = views_of(p["post_url"])
+        if v is None and alive(p["post_url"]):
+            counts["ok"] += 1  # public, views unknown (YouTube blocks the server's yt-dlp)
+            continue
         if v is None:
             counts["gone"] += 1
             gone.append(p["post_url"])

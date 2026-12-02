@@ -32,6 +32,7 @@ YT = {
     "not_for_kids": ['tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]'],
     "next": ['#next-button'],
     "public": ['tp-yt-paper-radio-button[name="PUBLIC"]'],
+    "public_notice_ok": ['ytcp-aadc-notice-dialog #got-it-button'],
     "done": ['#done-button'],
     "link": 'a[href*="/shorts/"], a[href*="youtu.be/"]',
 }
@@ -83,7 +84,26 @@ def upload_tiktok(page, cfg, nick, path, text) -> str:
     return link.get_attribute("href").split("?")[0]  # newest first; a pinned post would come before it
 
 
+def warm_up(page, cfg):
+    """Like a person before an upload: YouTube home, a few scrolls, then the Shorts feed, for a random
+    clipping.warmup_sec (owner: 30 s - 4 min). Never fails the post."""
+    lo, hi = cfg["clipping"].get("warmup_sec", (30, 240))
+    end = time.monotonic() + random.uniform(lo, hi)
+    try:
+        for url, scrolls in (("https://www.youtube.com/", random.randint(2, 5)), ("https://www.youtube.com/shorts", 10**6)):
+            page.goto(url, wait_until="domcontentloaded")
+            for _ in range(scrolls):
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                page.wait_for_timeout(min(left, random.uniform(4, 15)) * 1000)  # watch, then the next one
+                page.mouse.wheel(0, random.randint(400, 900))
+    except Exception as e:  # noqa: BLE001
+        log.info("warm-up stopped: %s", e)
+
+
 def upload_youtube(page, cfg, path, title, description, channel_id="") -> str:
+    warm_up(page, cfg)
     # a second (brand) channel of the Google account: its own Studio, else the upload goes to the main channel
     page.goto(f"https://studio.youtube.com/channel/{channel_id}/videos/upload?d=ud" if channel_id else YOUTUBE_UPLOAD,
               wait_until="domcontentloaded")
@@ -100,6 +120,9 @@ def upload_youtube(page, cfg, path, title, description, channel_id="") -> str:
         instagram.pause(cfg)
         first(page, YT["next"]).click()
     first(page, YT["public"], 30_000).click()
+    ok = maybe(page, YT["public_notice_ok"])  # a channel's first public video: "public videos can be seen by everyone"
+    if ok:
+        ok.click()
     link = page.locator(YT["link"]).first
     link.wait_for(timeout=120_000)
     url = link.get_attribute("href")
