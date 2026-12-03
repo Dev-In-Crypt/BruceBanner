@@ -239,3 +239,17 @@ def test_youtube_upload_goes_to_the_brand_channel(cfg):
         except StopIteration:
             pass
         assert p.url == want
+
+
+def test_notify_skips_submitted(cfg, con, monkeypatch):
+    cfg["clipping"]["campaigns"] = [{"name": "k", "post_window_hours": 72}]
+    con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at) VALUES ('C', 'k', 's', 'u', 'x')")
+    for i, sub in enumerate([None, "2026-12-02T20:00:00Z"]):  # the second one the operator (or Claude) already submitted
+        con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, post_url,"
+                    " published_at, submitted_at, created_at) VALUES ('C', ?, 'youtube', 'k', 'published', 'x', ?,"
+                    " '2026-12-02T19:00:00Z', ?, 'x')", (f"a{i}", f"https://youtube.com/shorts/{i}", sub))
+    con.commit()
+    sent = []
+    monkeypatch.setattr(clipping.telegram, "send", lambda text, dry=False: sent.append(text) or True)
+    assert clipping.notify(cfg, con, False, datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)) == 1
+    assert "shorts/0" in sent[0] and "shorts/1" not in sent[0]

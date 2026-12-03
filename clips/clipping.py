@@ -154,7 +154,7 @@ def notify(cfg, con, dry, now=None) -> int:
     """Links the operator still has to submit on clipping.net, grouped by campaign, with the window deadline."""
     now = now or datetime.now(timezone.utc)
     rows = con.execute("SELECT * FROM clip_posts WHERE state = 'published' AND notified_at IS NULL "
-                       "ORDER BY campaign, published_at").fetchall()
+                       "AND submitted_at IS NULL ORDER BY campaign, published_at").fetchall()
     by_camp = {}
     for r in rows:
         by_camp.setdefault(r["campaign"], []).append(r)

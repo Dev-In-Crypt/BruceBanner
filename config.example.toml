@@ -311,6 +311,7 @@ language = "en"                         # speech language of the campaign (whisp
 caption = "{hook}"                      # post caption; {hook}, {streamer}
 caption_tags = []                       # required items from the brief, e.g. "#kick"; added to every caption
 post_window_hours = 72                  # submit the link to clipping.net within this time
+submit_url = ""                         # the bounty's Submit tab on clipping.net (where the operator submits the links)
 
 [[clipping.campaigns]]
 name = "ako"                            # AKO x Clipping: $200 / 100K, 50K views to qualify (brief 24.11.2026)
