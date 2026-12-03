@@ -151,25 +151,29 @@ def set_hook(con, clip_id, hook) -> None:
 
 
 def notify(cfg, con, dry, now=None) -> int:
-    """Links the operator still has to submit on clipping.net, grouped by campaign, with the window deadline."""
+    """Links the operator still has to submit on clipping.net: one message once the day's posts are all out
+    (owner: not a message per post), grouped by campaign, with the window deadline. Failures alert on their own."""
     now = now or datetime.now(timezone.utc)
+    if con.execute("SELECT 1 FROM clip_posts WHERE state IN ('planned', 'built')").fetchone():
+        return 0  # the day's posts are still going out
     rows = con.execute("SELECT * FROM clip_posts WHERE state = 'published' AND notified_at IS NULL "
                        "AND submitted_at IS NULL ORDER BY campaign, published_at").fetchall()
+    if not rows:
+        return 0
     by_camp = {}
     for r in rows:
         by_camp.setdefault(r["campaign"], []).append(r)
-    for camp, posts in by_camp.items():
-        hours = kick.campaign(cfg, camp)["post_window_hours"]
-        for i in range(0, len(posts), 25):  # clipping.net takes up to 25 links at once
-            chunk = posts[i:i + 25]
-            deadline = min(db.parse_iso(p["published_at"]) for p in chunk) + timedelta(hours=hours)
-            left = max(0, int((deadline - now).total_seconds() // 3600))
-            text = (f"clipping.net, кампания {camp}: сабмитни {len(chunk)} ссылок (осталось ~{left} ч)\n"
-                    + "\n".join(p["post_url"] for p in chunk))
-            if telegram.send(text, dry=dry) and not dry:
-                with con:
-                    con.executemany("UPDATE clip_posts SET notified_at = ? WHERE id = ?",
-                                    [(db.now_iso(), p["id"]) for p in chunk])
+    parts = []
+    for camp, posts in by_camp.items():  # ponytail: >25 links of a campaign go in one list, split by hand then
+        deadline = min(db.parse_iso(p["published_at"]) for p in posts) + timedelta(
+            hours=kick.campaign(cfg, camp)["post_window_hours"])
+        left = max(0, int((deadline - now).total_seconds() // 3600))
+        parts.append(f"кампания {camp}: {len(posts)} ссылок (осталось ~{left} ч)\n"
+                     + "\n".join(p["post_url"] for p in posts))
+    if telegram.send("clipping.net, все посты дня вышли, сабмитни:\n\n" + "\n\n".join(parts), dry=dry) and not dry:
+        with con:
+            con.executemany("UPDATE clip_posts SET notified_at = ? WHERE id = ?",
+                            [(db.now_iso(), r["id"]) for r in rows])
     return len(rows)
 
 

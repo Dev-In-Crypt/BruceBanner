@@ -251,5 +251,9 @@ def test_notify_skips_submitted(cfg, con, monkeypatch):
     con.commit()
     sent = []
     monkeypatch.setattr(clipping.telegram, "send", lambda text, dry=False: sent.append(text) or True)
+    con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at)"
+                " VALUES ('C', 'a2', 'youtube', 'k', 'built', 'x', 'x')")  # the day's last post is still waiting
+    assert clipping.notify(cfg, con, False, datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)) == 0 and not sent
+    con.execute("UPDATE clip_posts SET state = 'failed' WHERE account = 'a2'")  # a failure alerts on its own
     assert clipping.notify(cfg, con, False, datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)) == 1
-    assert "shorts/0" in sent[0] and "shorts/1" not in sent[0]
+    assert len(sent) == 1 and "shorts/0" in sent[0] and "shorts/1" not in sent[0]
