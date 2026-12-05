@@ -241,6 +241,41 @@ def test_youtube_upload_goes_to_the_brand_channel(cfg):
         assert p.url == want
 
 
+def test_account_with_two_campaigns_takes_turns(cfg, con):
+    cfg["clipping"]["campaigns"] = [{"name": n, "language": "en", "caption": "{hook}", "post_window_hours": 72}
+                                    for n in ("a", "b")]
+    acc = {"nick": "yt1", "platform": "youtube", "adspower_id": "p", "campaign": ["a", "b"], "daily_limit": 1}
+    cfg["clipping"]["accounts"] = [acc]
+    for cid, camp in (("A0", "a"), ("A1", "a"), ("B1", "b")):
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook) "
+                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h')", (cid, camp))
+    con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
+                "VALUES ('A0', 'yt1', 'youtube', 'a', 'published', '2026-11-25T15:00:00Z', 'x')")  # posted for a
+    con.commit()
+    assert clipping.campaign_order(con, acc) == ["b", "a"]  # b never had a post
+    got = clipping.plan(cfg, con, True, datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc), random.Random(1))
+    assert [i["clip"] for i in got] == ["B1"]
+    assert clipping.plan(cfg, con, True, NOW, random.Random(1), hot="b")[0]["clip"] == "B1"  # campaign-go finds it
+
+
+def test_two_posts_a_day_one_per_campaign(cfg, con):
+    cfg["clipping"]["campaigns"] = [{"name": n, "language": "en", "caption": "{hook}", "post_window_hours": 72}
+                                    for n in ("a", "b")]
+    cfg["clipping"]["accounts"] = [{"nick": "yt1", "platform": "youtube", "adspower_id": "p", "campaign": ["a", "b"],
+                                    "daily_limit": 2, "min_post_gap_hours": 4}]
+    for cid, camp in (("A0", "a"), ("A1", "a"), ("B1", "b")):
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook) "
+                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h')", (cid, camp))
+    con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
+                "VALUES ('A0', 'yt1', 'youtube', 'a', 'published', '2026-11-26T03:30:00Z', 'x')")  # yesterday 22:30 NY
+    con.commit()
+    for seed in range(20):  # random slots: always both bounties, never closer than 4 h
+        got = clipping.plan(cfg, con, True, datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc), random.Random(seed))
+        assert sorted(i["clip"] for i in got) == ["A1", "B1"], seed
+        t = sorted(datetime.strptime(i["local_time"], "%H:%M") for i in got)
+        assert t[1] - t[0] >= timedelta(hours=4), (seed, t)
+
+
 def test_notify_skips_submitted(cfg, con, monkeypatch):
     cfg["clipping"]["campaigns"] = [{"name": "k", "post_window_hours": 72}]
     con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at) VALUES ('C', 'k', 's', 'u', 'x')")

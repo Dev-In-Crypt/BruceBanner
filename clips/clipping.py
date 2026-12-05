@@ -34,6 +34,19 @@ def account(cfg, nick) -> dict:
     raise SystemExit(f"clipping account {nick!r} not in config")
 
 
+def camps_of(acc) -> list[str]:
+    """An account posts for one campaign or several (a list: e.g. two bounties of one clipping.net campaign)."""
+    c = acc["campaign"]
+    return c if isinstance(c, list) else [c]
+
+
+def campaign_order(con, acc) -> list[str]:
+    """The account's campaigns, the one it posted for longest ago (or never) first: several campaigns take turns."""
+    last = dict(con.execute("SELECT campaign, MAX(scheduled_at) FROM clip_posts WHERE account = ? AND state != 'failed' "
+                            "GROUP BY campaign", (acc["nick"],)).fetchall())
+    return sorted(camps_of(acc), key=lambda c: last.get(c) or "")
+
+
 def caption(camp: dict, hook: str, streamer: str) -> str:
     text = camp.get("caption", "{hook}").format(hook=hook, streamer=streamer).strip()
     tags = [t for t in camp.get("caption_tags", []) if t.lower() not in text.lower()]
@@ -56,26 +69,33 @@ def plan(cfg, con, dry, now=None, rng=None, hot=None) -> list[dict]:
     k = cfg["clipping"]
     tz, out = ZoneInfo(k["timezone"]), []
     lo, hi = planner.day_bounds(now, tz)
-    accs = [a for a in accounts(cfg) if not hot or a["campaign"] == hot]
-    # owner: 1 post a day at a random time (10:00 today, 15:00 tomorrow, 12:00 after); the gap only stops hot mode
-    # from posting right after a regular post, the window already keeps two days' posts 12 h apart
-    gap = timedelta(hours=k.get("min_post_gap_hours", 12))
+    accs = [a for a in accounts(cfg) if not hot or hot in camps_of(a)]
     rng.shuffle(accs)
     for a in accs:
+        # owner: posts at random times (10:00 today, 15:00 tomorrow...); min_post_gap_hours (12, or the account's own:
+        # sports channels post twice a day, 4 h apart) keeps the day's posts apart and stops hot mode from posting
+        # right after a regular post
+        gap = timedelta(hours=a.get("min_post_gap_hours", k.get("min_post_gap_hours", 12)))
+        slot_rules = {**k, "min_gap_minutes": max(k["min_gap_minutes"], gap.total_seconds() // 60)}
         last = con.execute("SELECT MAX(MAX(scheduled_at), COALESCE(MAX(published_at), '')) FROM clip_posts"
-                           " WHERE account = ? AND state != 'failed'",
-                           (a["nick"],)).fetchone()[0]
+                           " WHERE account = ? AND state != 'failed'" + ("" if hot else " AND scheduled_at < ?"),
+                           (a["nick"], *(() if hot else (lo,)))).fetchone()[0]  # today's posts: pick_slot keeps the gap
         last = last and db.parse_iso(last)
         existing = [] if hot else [db.parse_iso(r[0]) for r in con.execute(
             "SELECT scheduled_at FROM clip_posts WHERE account = ? AND state != 'failed' AND scheduled_at >= ? "
             "AND scheduled_at < ?", (a["nick"], lo, hi))]
+        picked = []  # a dry run inserts nothing, so the order alone would pick the same campaign twice
         for n in range(k["hot_posts_per_account"] if hot else a["daily_limit"] - len(existing)):
-            clip = next_clip(con, a["campaign"], a["nick"])
+            clip, order = None, [hot] if hot else campaign_order(con, a)
+            for name in [c for c in order if c not in picked] + [c for c in order if c in picked]:
+                if clip := next_clip(con, name, a["nick"]):
+                    break
             slot = clip and (now + timedelta(minutes=n * k["hot_gap_minutes"]) if hot else
-                             planner.pick_slot(now, now.astimezone(tz).date(), existing, k, tz, rng))
+                             planner.pick_slot(now, now.astimezone(tz).date(), existing, slot_rules, tz, rng))
             if not slot or (last and slot < last + gap):
                 break
-            camp = kick.campaign(cfg, a["campaign"])
+            picked.append(name)
+            camp = kick.campaign(cfg, name)
             item = {"account": a["nick"], "platform": a["platform"], "clip": clip["id"],
                     "local_time": slot.astimezone(tz).strftime("%H:%M"), "hook": clip["hook"]}
             if not dry:
@@ -84,12 +104,13 @@ def plan(cfg, con, dry, now=None, rng=None, hot=None) -> list[dict]:
                         item["post_id"] = con.execute(
                             "INSERT INTO clip_posts (clip_id, account, platform, campaign, scheduled_at, caption,"
                             " created_at) VALUES (?,?,?,?,?,?,?)",
-                            (clip["id"], a["nick"], a["platform"], a["campaign"], db.iso(slot),
+                            (clip["id"], a["nick"], a["platform"], name, db.iso(slot),
                              caption(camp, clip["hook"], clip["streamer"]), db.now_iso())).lastrowid
                 except sqlite3.IntegrityError:  # this account already had the clip (a failed post keeps its row)
                     continue
             existing.append(slot)
-            last = slot
+            if hot:
+                last = slot
             out.append(item)
     for it in out:
         print(f"{it['account']:20} {it['platform']:8} {it['local_time']}  {it['clip']}  {it['hook']}")
