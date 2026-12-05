@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from clips import db, telegram
+from clips import clipping, db, telegram, vod
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,31 @@ def run_maintenance(cfg, con, dry, now=None) -> dict:
         if not dry:
             with con:
                 con.execute("UPDATE sources SET file_path = NULL WHERE id = ?", (r["id"],))
+    # 2b. clipping.net: whole videos already cut, cut pieces already copied, clips no account will post any more
+    src_dir = (cfg["data"] / "sources").resolve()
+    camps, accs = cfg["clipping"]["campaigns"], clipping.accounts(cfg)
+    for c in camps:
+        for url in c.get("videos", []):
+            vid = vod.video_id(url)
+            f = cfg["data"] / "sources" / f"vod_{vid}.mp4" if "://" in url else Path(url)
+            if Path(f).resolve().is_relative_to(src_dir) and con.execute(
+                    "SELECT 1 FROM kick_clips WHERE id LIKE ?", (f"vod:{vid}:%",)).fetchone():
+                n["sources"] += _rm(f, dry, f"video of {c['name']}, already cut")
+    for r in con.execute("SELECT video_url FROM kick_clips WHERE state != 'selected'").fetchall():
+        if "://" not in r[0] and Path(r[0]).resolve().is_relative_to(src_dir):
+            n["sources"] += _rm(r[0], dry, "clip input, already downloaded")
+    names = {c["name"] for c in camps}
+    for r in con.execute("SELECT id, campaign, state, file_path FROM kick_clips WHERE file_path IS NOT NULL").fetchall():
+        nicks = {a["nick"] for a in accs if r["campaign"] in clipping.camps_of(a)}
+        had = {x[0] for x in con.execute("SELECT account FROM clip_posts WHERE clip_id = ?", (r["id"],))}
+        planned = con.execute("SELECT 1 FROM clip_posts WHERE clip_id = ? AND state = 'planned'", (r["id"],)).fetchone()
+        # an account of a live campaign that never had it can still post it; a campaign with no accounts may be paused
+        if planned or (r["state"] == "ready" and r["campaign"] in names and (not nicks or nicks - had)):
+            continue
+        n["sources"] += _rm(r["file_path"], dry, f"clip {r['id']} {r['state']}, no account left to post it")
+        if not dry:
+            with con:
+                con.execute("UPDATE kick_clips SET file_path = NULL WHERE id = ?", (r["id"],))
     # 3. debug files
     cutoff = time.time() - m["keep_debug_days"] * 86400
     for d in ("screenshots", "raw"):

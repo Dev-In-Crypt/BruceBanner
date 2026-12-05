@@ -84,13 +84,18 @@ def upload_tiktok(page, cfg, nick, path, text) -> str:
     return link.get_attribute("href").split("?")[0]  # newest first; a pinned post would come before it
 
 
-def warm_up(page, cfg):
-    """Like a person before an upload: YouTube home, a few scrolls, then the Shorts feed, for a random
-    clipping.warmup_sec (owner: 30 s - 4 min). Never fails the post."""
+YT_WARM = ("https://www.youtube.com/", "https://www.youtube.com/shorts")
+X_WARM = ("https://x.com/home",)  # its videos play as they scroll into view; views only, no likes (owner 05.12)
+
+
+def warm_up(page, cfg, urls=YT_WARM):
+    """Like a person before an upload: a few scrolls of each feed, the last one until the time is up (YouTube: home,
+    then Shorts), for a random clipping.warmup_sec (owner: 30 s - 4 min). Never fails the post."""
     lo, hi = cfg["clipping"].get("warmup_sec", (30, 240))
     end = time.monotonic() + random.uniform(lo, hi)
     try:
-        for url, scrolls in (("https://www.youtube.com/", random.randint(2, 5)), ("https://www.youtube.com/shorts", 10**6)):
+        for i, url in enumerate(urls):
+            scrolls = 10**6 if i == len(urls) - 1 else random.randint(2, 5)
             page.goto(url, wait_until="domcontentloaded")
             for _ in range(scrolls):
                 left = end - time.monotonic()
@@ -135,6 +140,7 @@ def upload_youtube(page, cfg, path, title, description, channel_id="") -> str:
 
 
 def upload_x(page, cfg, nick, path, text) -> str:
+    warm_up(page, cfg, X_WARM)
     page.goto(X_COMPOSE, wait_until="domcontentloaded")
     if logged_out(page):
         raise instagram.HealthProblem("logged_out")

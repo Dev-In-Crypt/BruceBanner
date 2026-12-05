@@ -57,6 +57,7 @@ def next_clip(con, camp: str, nick: str):
     """Best ready clip of the campaign this account never had; clips no account posted yet come first."""
     return con.execute(
         "SELECT k.* FROM kick_clips k WHERE k.state = 'ready' AND k.campaign = ? AND COALESCE(k.hook, '') != '' "
+        "AND k.file_path IS NOT NULL "  # maintenance deletes a clip once every account had it
         "AND NOT EXISTS (SELECT 1 FROM clip_posts p WHERE p.clip_id = k.id AND p.account = ?) "
         "ORDER BY (SELECT COUNT(*) FROM clip_posts p WHERE p.clip_id = k.id AND p.state != 'failed'), "
         "k.score DESC LIMIT 1", (camp, nick)).fetchone()

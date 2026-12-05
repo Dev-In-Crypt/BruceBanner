@@ -247,8 +247,8 @@ def test_account_with_two_campaigns_takes_turns(cfg, con):
     acc = {"nick": "yt1", "platform": "youtube", "adspower_id": "p", "campaign": ["a", "b"], "daily_limit": 1}
     cfg["clipping"]["accounts"] = [acc]
     for cid, camp in (("A0", "a"), ("A1", "a"), ("B1", "b")):
-        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook) "
-                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h')", (cid, camp))
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook, file_path) "
+                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h', 'f')", (cid, camp))
     con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
                 "VALUES ('A0', 'yt1', 'youtube', 'a', 'published', '2026-11-25T15:00:00Z', 'x')")  # posted for a
     con.commit()
@@ -264,8 +264,8 @@ def test_two_posts_a_day_one_per_campaign(cfg, con):
     cfg["clipping"]["accounts"] = [{"nick": "yt1", "platform": "youtube", "adspower_id": "p", "campaign": ["a", "b"],
                                     "daily_limit": 2, "min_post_gap_hours": 4}]
     for cid, camp in (("A0", "a"), ("A1", "a"), ("B1", "b")):
-        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook) "
-                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h')", (cid, camp))
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook, file_path) "
+                    "VALUES (?, ?, 's', 'u', 'x', 'ready', 1, 'h', 'f')", (cid, camp))
     con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
                 "VALUES ('A0', 'yt1', 'youtube', 'a', 'published', '2026-11-26T03:30:00Z', 'x')")  # yesterday 22:30 NY
     con.commit()

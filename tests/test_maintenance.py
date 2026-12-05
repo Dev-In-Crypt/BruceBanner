@@ -28,3 +28,21 @@ def test_maintenance(cfg, con):
     assert not done.exists() and waiting.exists() and clip.exists()     # a reel waiting to be posted is kept
     backup = d / "backups/clips-20261117.db"
     assert sqlite3.connect(backup).execute("SELECT COUNT(*) FROM publications").fetchone()[0] == 2
+
+
+def test_maintenance_clipping_sources(cfg, con):
+    s = cfg["data"] / "sources"
+    whole, cut1, f1, f2, f3 = (s / f"{x}.mp4" for x in ("whole", "cut_1", "vod_1", "vod_2", "gone"))
+    for f in (whole, cut1, f1, f2, f3):
+        f.write_bytes(b"x")
+    cfg["clipping"]["campaigns"] = [{"name": "g", "videos": [str(whole)]}]
+    cfg["clipping"]["accounts"] = [{"nick": n, "adspower_id": "x", "campaign": "g"} for n in ("a1", "a2")]
+    for cid, camp, url, f in (("vod:whole:1", "g", cut1, f1), ("vod:whole:2", "g", "u", f2), ("K", "old", "u", f3)):
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, file_path) "
+                    "VALUES (?, ?, 's', ?, 'x', 'ready', ?)", (cid, camp, str(url), str(f)))
+    for cid, acc in (("vod:whole:1", "a1"), ("vod:whole:1", "a2"), ("vod:whole:2", "a1")):
+        con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
+                    "VALUES (?, ?, 'youtube', 'g', 'published', 'x', 'x')", (cid, acc))
+    con.commit()
+    assert maintenance.run_maintenance(cfg, con, False)["sources"] == 4
+    assert not any(f.exists() for f in (whole, cut1, f1, f3)) and f2.exists()  # a2 can still post clip 2
