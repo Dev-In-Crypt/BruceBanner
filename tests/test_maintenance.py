@@ -40,9 +40,9 @@ def test_maintenance_clipping_sources(cfg, con):
     for cid, camp, url, f in (("vod:whole:1", "g", cut1, f1), ("vod:whole:2", "g", "u", f2), ("K", "old", "u", f3)):
         con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, file_path) "
                     "VALUES (?, ?, 's', ?, 'x', 'ready', ?)", (cid, camp, str(url), str(f)))
-    for cid, acc in (("vod:whole:1", "a1"), ("vod:whole:1", "a2"), ("vod:whole:2", "a1")):
+    for cid, acc, st in (("vod:whole:1", "a1", "published"), ("vod:whole:2", "a1", "failed")):
         con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
-                    "VALUES (?, ?, 'youtube', 'g', 'published', 'x', 'x')", (cid, acc))
+                    "VALUES (?, ?, 'youtube', 'g', ?, 'x', 'x')", (cid, acc, st))
     con.commit()
     assert maintenance.run_maintenance(cfg, con, False)["sources"] == 4
-    assert not any(f.exists() for f in (whole, cut1, f1, f3)) and f2.exists()  # a2 can still post clip 2
+    assert not any(f.exists() for f in (whole, cut1, f1, f3)) and f2.exists()  # clip 1 posted once: done; clip 2 failed on a1, a2 can take it

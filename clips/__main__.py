@@ -79,6 +79,7 @@ def parser() -> argparse.ArgumentParser:
     cp = sub.add_parser("clip-preview", parents=[common], help="clipping: build one clip to a file to look at")
     cp.add_argument("clip_id")
     cp.add_argument("--out", required=True)
+    cp.add_argument("--account", help="edit it in this channel's look (subtitles, cuts, punch-ins)")
     sub.add_parser("clip-plan", parents=[common], help="clipping: plan today's posts and build them")
     sub.add_parser("clip-publish", parents=[common], help="clipping: post due videos, send links to submit")
     sub.add_parser("clip-stats", parents=[common], help="clipping: views of our posts, alert on deleted ones")
@@ -128,7 +129,8 @@ def run_clipping(args, cfg, con) -> None:
         if not c:
             raise SystemExit(f"no ready clip {args.clip_id!r} (run kick first)")
         print(json.dumps(video.build_clip(c["file_path"], c["hook"] or c["title"] or "", c["streamer"], cfg, args.out,
-                                          seed=c["id"], camp=kick.campaign(cfg, c["campaign"]))))
+                                          seed=c["id"], camp=kick.campaign(cfg, c["campaign"]),
+                                          style=args.account and clipping.clip_style(cfg, args.account))))
     elif args.command == "clip-plan":
         clipping.plan(cfg, con, dry)
     elif args.command == "clip-publish":

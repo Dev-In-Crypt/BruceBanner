@@ -317,6 +317,8 @@ def check_file(path, cfg, expected_duration) -> list[str]:
         errors.append(f"pix_fmt {v.get('pix_fmt')}, expected yuv420p")
     if (v["width"], v["height"]) != (c["width"], c["height"]):
         errors.append(f"resolution {v['width']}x{v['height']}, expected {c['width']}x{c['height']}")
+    if v.get("sample_aspect_ratio", "1:1") not in ("1:1", "0:1"):  # anything else plays stretched (06.12)
+        errors.append(f"pixel aspect {v['sample_aspect_ratio']}, expected 1:1")
     if v.get("r_frame_rate") != f"{c['fps']}/1":
         errors.append(f"frame rate {v.get('r_frame_rate')}, expected {c['fps']}/1")
     if not a:
@@ -469,22 +471,24 @@ def wrap(draw, text, f, width) -> list[str]:
     return best
 
 
-def clip_overlay_png(cfg, hook, streamer, out, camp=None) -> None:
-    """Transparent 1080x1920 layer: the hook on white plates above the video, the brand bar right under it
-    (bar = "none": no bar; briefs that ban extra logos)."""
-    L, c, bar = clip_layout(cfg, camp), cfg["compose"], (camp or {}).get("bar", "kick")
+def clip_overlay_png(cfg, hook, streamer, out, camp=None, style=None) -> None:
+    """Transparent 1080x1920 layer: the hook on plates above the video (the channel style's font and colors, else
+    black on white), the brand bar right under it (bar = "none": no bar; briefs that ban extra logos)."""
+    L, c, bar, st = clip_layout(cfg, camp), cfg["compose"], (camp or {}).get("bar", "kick"), style or {}
     W, H = c["width"], c["height"]
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     if hook:
-        f, lh = font(L["font_file"], L["hook_size"]), round(L["hook_size"] * 1.25)
+        ff = st["hook_font"] if Path(st.get("hook_font", "")).is_file() else L["font_file"]
+        f, lh = font(ff, L["hook_size"]), round(L["hook_size"] * 1.25)
         lines = wrap(d, hook, f, W - 160)[: L["hook_max_lines"]]
         y0 = L["video_y"] - 30 - lh * len(lines)  # the block ends just above the video
         for i, line in enumerate(lines):
             tw, y = d.textlength(line, font=f), y0 + i * lh
-            d.rounded_rectangle([(W - tw) / 2 - 26, y - 6, (W + tw) / 2 + 26, y + lh + 6], radius=20, fill="white")
+            d.rounded_rectangle([(W - tw) / 2 - 26, y - 6, (W + tw) / 2 + 26, y + lh + 6], radius=20,
+                                fill=st.get("plate", "white"))
         for i, line in enumerate(lines):
-            d.text((W / 2, y0 + i * lh + lh / 2), line, font=f, fill="black", anchor="mm")
+            d.text((W / 2, y0 + i * lh + lh / 2), line, font=f, fill=st.get("ink", "black"), anchor="mm")
     if (camp or {}).get("watermark"):  # the brief's watermark: centered, inside the video, never at the screen edge
         wm = Image.open(camp["watermark"]).convert("RGBA")
         ww = L.get("watermark_w", 300)
@@ -513,10 +517,131 @@ def clip_layout(cfg, camp=None) -> dict:
     return {**cfg["clipping"]["layout"], **((camp or {}).get("layout") or {})}
 
 
-def build_clip(src, hook, streamer, cfg, out, seed="", camp=None) -> dict:
-    """One clipping.net video: blurred (or black) background, the stream cropped into the video box with a small
-    per-post variation (zoom, position, color), the overlay on top. Validated; a bad file never replaces `out`."""
-    L, c = clip_layout(cfg, camp), cfg["compose"]
+# ---------- clip editing (owner 06.12): word subtitles, pauses cut, punch-in shots, a look per channel ----------
+
+M, SP = "/usr/share/fonts/opentype/montserrat/Montserrat-", "/usr/share/fonts/opentype/league-spartan/LeagueSpartan-"
+CLIP_STYLES = [  # one per channel (account `style`, else its place in the config): no two channels look alike
+    {"font": "Montserrat Black", "size": 80, "color": "#FFFFFF", "active": "#FFE600", "edge": "#000000", "box": False,
+     "upper": True, "words": 3, "gap": 120, "hook_font": M + "Black.otf", "plate": "#FFFFFF", "ink": "#000000",
+     "bg": "blur", "dim": -0.12, "close": 1.22},
+    {"font": "League Spartan Black", "size": 84, "color": "#FFFFFF", "active": "#00E5FF", "edge": "#000000",
+     "box": True, "upper": True, "words": 2, "gap": 170, "hook_font": SP + "Black.otf", "plate": "#111111",
+     "ink": "#FFFFFF", "bg": "blur", "dim": -0.32, "close": 1.26},
+    {"font": "Bebas Neue Bold", "size": 110, "color": "#FFFFFF", "active": "#FF3B3B", "edge": "#000000", "box": False,
+     "upper": True, "words": 3, "gap": 110, "hook_font": "/usr/share/fonts/opentype/bebas-neue/BebasNeue-Bold.otf",
+     "plate": "#FFE600", "ink": "#000000", "bg": "#111111", "close": 1.2},
+    {"font": "Lato Black", "size": 74, "color": "#FFFFFF", "active": "#7CFF4F", "edge": "#000000", "box": False,
+     "upper": False, "words": 4, "gap": 210, "hook_font": "/usr/share/fonts/truetype/lato/Lato-Black.ttf",
+     "plate": "#FFFFFF", "ink": "#111111", "bg": "blur", "dim": -0.2, "close": 1.18},
+    {"font": "Roboto Black", "size": 82, "color": "#FFD400", "active": "#FFFFFF", "edge": "#000000", "box": False,
+     "upper": True, "words": 2, "gap": 140,
+     "hook_font": "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Black.ttf", "plate": "#FF2D55",
+     "ink": "#FFFFFF", "bg": "blur", "dim": -0.25, "close": 1.28},
+    {"font": "Open Sans Extrabold", "size": 74, "color": "#FFFFFF", "active": "#FF9F1C", "edge": "#0B1E3F",
+     "box": True, "upper": False, "words": 3, "gap": 130,
+     "hook_font": "/usr/share/fonts/truetype/open-sans/OpenSans-ExtraBold.ttf", "plate": "#FFFFFF",
+     "ink": "#0B1E3F", "bg": "#0B1E3F", "close": 1.2},
+    {"font": "Montserrat ExtraBold", "size": 76, "color": "#FFFFFF", "active": "#B388FF", "edge": "#000000",
+     "box": False, "upper": True, "words": 3, "gap": 190, "hook_font": M + "ExtraBold.otf", "plate": "#B388FF",
+     "ink": "#000000", "bg": "blur", "dim": -0.12, "close": 1.24},
+    {"font": "League Spartan ExtraBold", "size": 80, "color": "#000000", "active": "#E10600", "edge": "#FFFFFF",
+     "box": True, "upper": True, "words": 3, "gap": 150, "hook_font": SP + "ExtraBold.otf", "plate": "#FFFFFF",
+     "ink": "#E10600", "bg": "blur", "dim": -0.28, "close": 1.22},
+    {"font": "Lato Heavy", "size": 78, "color": "#FFFFFF", "active": "#00FF85", "edge": "#000000", "box": False,
+     "upper": False, "words": 3, "gap": 125, "hook_font": "/usr/share/fonts/truetype/lato/Lato-Heavy.ttf",
+     "plate": "#00FF85", "ink": "#000000", "bg": "#1A1A1A", "close": 1.25},
+]
+
+
+def words_of(src, cfg, language="en") -> list[tuple[float, float, str]]:
+    """Every spoken word with its time (faster-whisper, clipping.edit.model; small: better words than the base
+    model of the speech check)."""
+    import numpy as np
+    from clips import trends  # trends imports this module
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le",
+                          "-"], capture_output=True, check=True).stdout
+    segs, _ = trends._whisper(cfg["clipping"].get("edit", {}).get("model", "small")).transcribe(
+        np.frombuffer(raw, np.float32), language=language, beam_size=5, vad_filter=True, word_timestamps=True)
+    return [(w.start, w.end, w.word.strip()) for s in segs for w in s.words if w.word.strip()]
+
+
+def shots(words, dur, max_pause, shot_sec, rng) -> list[tuple[float, float, list]]:
+    """The cut: every silence longer than max_pause shortened to it, then the pieces split at word ends into shots
+    of shot_sec (each cut is a punch-in or back, which hides the jump). Shot = (start, end, its words)."""
+    if not words:
+        return [(0.0, dur, [])]
+    pad, pieces = max_pause / 2, [[words[0]]]
+    for w in words[1:]:
+        if w[0] - pieces[-1][-1][1] > max_pause:
+            pieces.append([w])
+        else:
+            pieces[-1].append(w)
+    out = []
+    for i, p in enumerate(pieces):
+        s = max(0.0, p[0][0] - (0.15 if i == 0 else pad))
+        e = min(dur, p[-1][1] + (0.6 if i == len(pieces) - 1 else pad))  # the payoff gets its moment
+        cur, start, target = [], s, rng.uniform(*shot_sec)
+        for j, w in enumerate(p):
+            cur.append(w)
+            if j + 1 < len(p) and w[1] - start >= target and e - w[1] > 1.0:
+                cut = (w[1] + p[j + 1][0]) / 2
+                out.append((start, cut, cur))
+                cur, start, target = [], cut, rng.uniform(*shot_sec)
+        out.append((start, e, cur))
+    return out
+
+
+def _ass_color(hex_rgb, alpha=0) -> str:
+    h = hex_rgb.lstrip("#")
+    return f"&H{alpha:02X}{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+
+
+def _ass_time(t) -> str:
+    cs = round(max(t, 0) * 100)
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def ass_subs(cut, st, W, H, y) -> str:
+    """Word-by-word subtitles in the output timeline: a few words at a time, the spoken one in the active color."""
+    words, off = [], 0.0
+    for s, e, ws in cut:
+        words += [(off + a - s, off + min(b, e) - s, t) for a, b, t in ws]
+        off += e - s
+    chunks = [[]]
+    for i, w in enumerate(words):
+        chunks[-1].append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if nxt and (len(chunks[-1]) >= st["words"] or w[2][-1] in ".,?!" or nxt[0] - w[1] > 0.3):
+            chunks.append([])
+    edge = _ass_color(st["edge"], 0x30 if st["box"] else 0)
+    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: {W}\nPlayResY: {H}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+            "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: S,{font},{size},{c},{c},{edge},{edge},-1,0,0,0,100,100,0,0,{bs},{ol},0,5,60,60,0,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n").format(
+        W=W, H=H, font=st["font"], size=st["size"], c=_ass_color(st["color"]), edge=edge,
+        bs=3 if st["box"] else 1, ol=14 if st["box"] else 6)
+    clean = lambda t: (t.upper() if st["upper"] else t).strip(".,").replace("{", "").replace("}", "")  # noqa: E731
+    lines = []
+    for n, ch in enumerate(chunks):
+        nxt_start = next((c[0][0] for c in chunks[n + 1:] if c), off)
+        for j, w in enumerate(ch):
+            t0 = ch[0][0] if j == 0 else w[0]
+            t1 = ch[j + 1][0] if j + 1 < len(ch) else min(w[1] + 0.3, nxt_start)
+            text = " ".join(f"{{\\c{_ass_color(st['active'])}}}{clean(x[2])}{{\\c}}" if k == j else clean(x[2])
+                            for k, x in enumerate(ch))
+            if t1 > t0:
+                lines.append(f"Dialogue: 0,{_ass_time(t0)},{_ass_time(t1)},S,,0,0,0,,{{\\pos({W // 2},{y})}}{text}")
+    return head + "\n".join(lines) + "\n"
+
+
+def build_clip(src, hook, streamer, cfg, out, seed="", camp=None, style=None) -> dict:
+    """One clipping.net video: background, the stream cropped into the video box with a small per-post variation
+    (zoom, position, color), the overlay on top. With a channel style (clipping.edit) also edited: pauses cut,
+    a punch-in on every other shot, word subtitles under the video in the channel's look.
+    Validated; a bad file never replaces `out`."""
+    L, c, st = clip_layout(cfg, camp), cfg["compose"], style or {}
     W, H, fps = c["width"], c["height"], c["fps"]
     VW, VH, VY = L["video_w"], L["video_h"], L["video_y"]
     info = probe(src)
@@ -526,28 +651,51 @@ def build_clip(src, hook, streamer, cfg, out, seed="", camp=None) -> dict:
     r = random.Random(seed)
     z, fx, fy = r.uniform(1.0, 1.08), r.uniform(0.42, 0.58), r.uniform(0.42, 0.58)
     sat, con = r.uniform(0.96, 1.08), r.uniform(0.98, 1.05)
+    ed = cfg["clipping"].get("edit", {})
+    words = words_of(src, cfg, (camp or {}).get("language", "en")) if style and info["audio"] else []
+    cut = shots(words, dur, (camp or {}).get("max_pause", ed.get("max_pause", 0.35)), ed.get("shot_sec", (2.5, 4.5)),
+                r) if words else [(0.0, dur, [])]
+    total = round(sum(e - s for s, e, _ in cut), 3)
     out = Path(out)
     part = out.with_name(out.name + ".part.mp4")
     with tempfile.TemporaryDirectory(dir=cfg["data"] / "tmp") as tmp:
         overlay = Path(tmp) / "overlay.png"
-        clip_overlay_png(cfg, hook, streamer, overlay, camp)
+        clip_overlay_png(cfg, hook, streamer, overlay, camp, style)
         args = ["ffmpeg", "-v", "error", "-y", "-i", src, "-loop", "1", "-framerate", fps, "-i", overlay]
         audio = "[0:a]"
         if info["audio"] is None:
             args += ["-f", "lavfi", "-t", dur, "-i", "anullsrc=r=48000:cl=stereo"]
             audio = "[2:a]"
-        bg = (f"[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=28,"
-              f"eq=brightness=-0.12[bg]" if L["background"] == "blur" else f"[a]scale={W}:{H},drawbox=c=black:t=fill[bg]")
-        graph = (f"[0:v]fps={fps},setsar=1,split[a][b];{bg};"
-                 f"[b]scale={round(VW * z)}:{round(VH * z)}:force_original_aspect_ratio=increase,"
-                 f"crop={VW}:{VH}:(iw-{VW})*{fx:.3f}:(ih-{VH})*{fy:.3f},eq=saturation={sat:.3f}:contrast={con:.3f}[fg];"
-                 f"[bg][fg]overlay={(W - VW) // 2}:{VY}[m];[m][1:v]overlay=0:0:shortest=1,format=yuv420p[v];"
-                 f"{audio}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad[o]")
-        run(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[o]", "-t", dur,
+        n = len(cut)
+        graph = (f"[0:v]fps={fps},setsar=1,split={n}{''.join(f'[s{i}]' for i in range(n))};"
+                 f"{audio}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                 f"asplit={n}{''.join(f'[t{i}]' for i in range(n))};")
+        for i, (s, e, _) in enumerate(cut):
+            zi, fyi = (z * st.get("close", 1.2), min(fy, 0.42)) if i % 2 else (z, fy)  # close-ups lean to the faces
+            fade = f",afade=t=in:d=0.02,afade=t=out:st={max(e - s - 0.02, 0):.3f}:d=0.02" if n > 1 else ""
+            graph += (f"[s{i}]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS,"
+                      f"scale={round(VW * zi)}:{round(VH * zi)}:force_original_aspect_ratio=increase,"
+                      f"crop={VW}:{VH}:(iw-{VW})*{fx:.3f}:(ih-{VH})*{fyi:.3f},"
+                      f"eq=saturation={sat:.3f}:contrast={con:.3f},setsar=1[f{i}];"
+                      f"[t{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{fade}[u{i}];")
+        graph += f"{''.join(f'[f{i}][u{i}]' for i in range(n))}concat=n={n}:v=1:a=1[fg0][a0];[fg0]split[fg][bs];"
+        bg = st.get("bg", "blur" if L["background"] == "blur" else "#000000")
+        # setsar=1: scale keeps the picture's shape by stretching the pixels, and players then stretch the video
+        graph += (f"[bs]scale={W}:{H},setsar=1,drawbox=c=0x{bg[1:]}:t=fill[bg];" if bg.startswith("#") else
+                  f"[bs]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,gblur=sigma=28,"
+                  f"eq=brightness={st.get('dim', -0.12)}[bg];")
+        subs = ""
+        if words:
+            ass = Path(tmp) / "subs.ass"
+            ass.write_text(ass_subs(cut, st, W, H, min(VY + VH + st["gap"], H - 260)), encoding="utf-8")
+            subs = f",ass={ass.as_posix()}:fontsdir=/usr/share/fonts"
+        graph += (f"[bg][fg]overlay={(W - VW) // 2}:{VY}[m];[m][1:v]overlay=0:0:shortest=1{subs},setsar=1,format=yuv420p[v];"
+                  "[a0]apad[o]")
+        run(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[o]", "-t", total,
                     *_encode_args(cfg, c["crf"], c["preset"]), part])
-    problems = check_file(part, cfg, dur)
+    problems = check_file(part, cfg, total)
     if problems:
         part.unlink(missing_ok=True)
         raise ValueError("; ".join(problems))
     os.replace(part, out)
-    return {"duration": round(dur, 3), "hook": hook, "streamer": streamer}
+    return {"duration": total, "hook": hook, "streamer": streamer, "shots": n, "words": len(words)}

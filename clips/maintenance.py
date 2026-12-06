@@ -59,11 +59,13 @@ def run_maintenance(cfg, con, dry, now=None) -> dict:
     for r in con.execute("SELECT id, campaign, state, file_path FROM kick_clips WHERE file_path IS NOT NULL").fetchall():
         nicks = {a["nick"] for a in accs if r["campaign"] in clipping.camps_of(a)}
         had = {x[0] for x in con.execute("SELECT account FROM clip_posts WHERE clip_id = ?", (r["id"],))}
-        planned = con.execute("SELECT 1 FROM clip_posts WHERE clip_id = ? AND state = 'planned'", (r["id"],)).fetchone()
-        # an account of a live campaign that never had it can still post it; a campaign with no accounts may be paused
-        if planned or (r["state"] == "ready" and r["campaign"] in names and (not nicks or nicks - had)):
+        states = {x[0] for x in con.execute("SELECT state FROM clip_posts WHERE clip_id = ?", (r["id"],))}
+        # one clip, one channel: built or posted once it is done; a failed post frees it for a channel that never had it
+        # (a campaign with no accounts may be paused)
+        if "planned" in states or (r["state"] == "ready" and r["campaign"] in names and states <= {"failed"}
+                                   and (not nicks or nicks - had)):
             continue
-        n["sources"] += _rm(r["file_path"], dry, f"clip {r['id']} {r['state']}, no account left to post it")
+        n["sources"] += _rm(r["file_path"], dry, f"clip {r['id']} {r['state']}, already posted or no channel left")
         if not dry:
             with con:
                 con.execute("UPDATE kick_clips SET file_path = NULL WHERE id = ?", (r["id"],))

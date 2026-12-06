@@ -292,3 +292,35 @@ def test_notify_skips_submitted(cfg, con, monkeypatch):
     con.execute("UPDATE clip_posts SET state = 'failed' WHERE account = 'a2'")  # a failure alerts on its own
     assert clipping.notify(cfg, con, False, datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)) == 1
     assert len(sent) == 1 and "shorts/0" in sent[0] and "shorts/1" not in sent[0]
+
+
+def test_one_clip_one_channel(cfg, con):
+    cfg["clipping"]["campaigns"] = [{"name": "a", "language": "en", "caption": "{hook}", "post_window_hours": 72}]
+    cfg["clipping"]["accounts"] = [{"nick": n, "platform": "youtube", "adspower_id": n, "campaign": "a",
+                                    "daily_limit": 1} for n in ("y1", "y2", "y3")]
+    for cid, score in (("A", 9), ("B", 5), ("C", 1)):
+        con.execute("INSERT INTO kick_clips (id, campaign, streamer, video_url, fetched_at, state, score, hook, file_path) "
+                    "VALUES (?, 'a', 's', 'u', 'x', 'ready', ?, 'h', 'f')", (cid, score))
+    for cid, acc, st in (("A", "y1", "published"), ("B", "y1", "failed")):
+        con.execute("INSERT INTO clip_posts (clip_id, account, platform, campaign, state, scheduled_at, created_at) "
+                    "VALUES (?, ?, 'youtube', 'a', ?, '2026-11-25T15:00:00Z', 'x')", (cid, acc, st))
+    con.commit()
+    for seed in range(10):
+        got = clipping.plan(cfg, con, True, datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc), random.Random(seed))
+        clips = {i["account"]: i["clip"] for i in got}
+        assert sorted(clips.values()) == ["B", "C"], seed  # A is posted, nobody gets it again; never one clip twice
+        assert clips.get("y1") != "B", seed  # its failed clip goes to another channel
+
+
+def test_edit_cuts_pauses_and_subtitles():
+    words = [(1.0, 1.4, "Why"), (1.5, 1.9, "would"), (2.0, 2.3, "you."), (4.0, 4.4, "Because"), (4.5, 5.0, "bacon!"),
+             (5.1, 5.5, "Every"), (5.6, 6.0, "single"), (6.1, 6.5, "time")]
+    cut = video.shots(words, 9.0, 0.4, (1.0, 1.0), random.Random(1))
+    assert cut[0][0] == 0.85 and cut[-1][1] == 7.1  # lead-in and tail trimmed, the payoff keeps 0.6 s
+    assert abs(sum(e - s for s, e, _ in cut) - 4.95) < 1e-9  # the 1.7 s silence is cut to 0.4 s
+    assert [w for *_, ws in cut for w in ws] == words and len(cut) > 2  # every word kept, several shots
+    st = {**video.CLIP_STYLES[0], "words": 2}
+    ass = video.ass_subs(cut, st, 1080, 1920, 1400)
+    lines = [x for x in ass.splitlines() if x.startswith("Dialogue")]
+    assert len(lines) == len(words) and "BACON!" in ass and "YOU." not in ass  # one event per spoken word
+    assert lines[0].startswith("Dialogue: 0,0:00:00.15,") and r"{\pos(540,1400)}" in lines[0]
